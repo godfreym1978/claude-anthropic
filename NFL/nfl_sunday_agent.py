@@ -1,14 +1,23 @@
-import os
+import asyncio
 import json
+import re
 import time
 import urllib.request
-from anthropic import Anthropic
-
-# Initialize Anthropic client (requires ANTHROPIC_API_KEY in env)
-client = Anthropic()
+from collections import deque
+from anthropic import AsyncAnthropic
 
 # Public ESPN NFL Scoreboard endpoint (no API key required)
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
+
+# Cost-optimized model policy (ADR-006: Haiku exclusively)
+MODEL_ID = "claude-haiku-4-5"
+
+# Deterministic Regex Gates (ADR-007: Filter routine plays & PATs at 0 tokens)
+PAT_PLAY_RE = re.compile(r"\bextra point is (?:good|no good)\b", re.IGNORECASE)
+HIGH_IMPACT_PLAY_RE = re.compile(
+    r"\b(touchdown|intercept(?:ed|ion)|fumbles?|blocked|safety|onside)\b",
+    re.IGNORECASE,
+)
 
 # 1. Define Tools (CCA-F Domain 3 & 4: Strict JSON Schemas + Clear Boundaries)
 TOOLS = [
@@ -16,7 +25,9 @@ TOOLS = [
         "name": "classify_game_event",
         "description": (
             "REQUIRED FIRST STEP. Classify the detected NFL game state change into a structured "
-            "event category before deciding whether to send an alert."
+            "event category before deciding whether to send an alert. Routine 1-point PAT kicks "
+            "after an already-alerted touchdown or subsequent plays within an already-alerted "
+            "red-zone trip MUST be classified as ROUTINE_UPDATE with LOW urgency."
         ),
         "input_schema": {
             "type": "object",
@@ -25,54 +36,50 @@ TOOLS = [
                 "matchup": {"type": "string", "description": "e.g., 'KC @ BUF'"},
                 "event_type": {
                     "type": "string",
-                    "enum": ["TOUCHDOWN", "LEAD_CHANGE", "RED_ZONE_THREAT", "TWO_MINUTE_DRILL", "FINAL_UPSET", "ROUTINE_UPDATE"]
+                    "enum": [
+                        "TOUCHDOWN",
+                        "LEAD_CHANGE",
+                        "RED_ZONE_THREAT",
+                        "TWO_MINUTE_DRILL",
+                        "FINAL_UPSET",
+                        "ROUTINE_UPDATE",
+                    ],
                 },
                 "urgency": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
                 "key_player": {
                     "type": ["string", "null"],
-                    "description": "Name of player involved if mentioned in last play, otherwise null."
-                }
+                    "description": "Name of player involved if mentioned in last play, otherwise null.",
+                },
             },
             "required": ["game_id", "matchup", "event_type", "urgency", "key_player"],
-            "additionalProperties": False
-        }
+            "additionalProperties": False,
+        },
     },
     {
         "name": "dispatch_alert",
         "description": (
-            "Send a push notification or webhook alert ONLY for HIGH urgency events "
-            "(lead changes, 4th-quarter red zone drives, or final upsets). Never call for ROUTINE_UPDATE."
+            "Send a push notification or webhook alert ONLY for genuinely new HIGH urgency events "
+            "(touchdowns, lead changes, initial red-zone entries, 4th-quarter <2:00 two-minute drills, "
+            "or final upsets). Never call for ROUTINE_UPDATE or events already covered in recent_alerts."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "headline": {"type": "string", "description": "Punchy <80 char alert headline"},
-                "summary": {"type": "string", "description": "2-sentence context including down, distance, and clock"},
-                "channel": {"type": "string", "enum": ["mobile_push", "console_log"]}
+                "summary": {
+                    "type": "string",
+                    "description": "2-sentence context including down, distance, and clock",
+                },
+                "channel": {"type": "string", "enum": ["mobile_push", "console_log"]},
             },
             "required": ["headline", "summary", "channel"],
-            "additionalProperties": False
-        }
-    }
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
-# 2. Local Tool Execution Handlers
-def execute_tool(name: str, tool_input: dict) -> str:
-    if name == "classify_game_event":
-        print(f"  [CLASSIFIER] {tool_input['matchup']} -> {tool_input['event_type']} ({tool_input['urgency']})")
-        return json.dumps({"status": "classified", "recorded": tool_input})
-
-    if name == "dispatch_alert":
-        print(f"\n🚨 [ALERT DISPATCHED via {tool_input['channel']}]")
-        print(f"   HEADLINE: {tool_input['headline']}")
-        print(f"   SUMMARY:  {tool_input['summary']}\n")
-        return json.dumps({"status": "sent", "timestamp": time.time()})
-
-    return json.dumps({"error": f"Unknown tool: {name}", "retryable": False})
-
-
-# 3. Fetch Live ESPN Scoreboard Snapshot
+# 2. Fetch Live ESPN Scoreboard Snapshot (Deterministic Ingestion - ADR-001)
 def fetch_nfl_games() -> list[dict]:
     req = urllib.request.Request(ESPN_SCOREBOARD_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
@@ -96,99 +103,257 @@ def fetch_nfl_games() -> list[dict]:
             "home_score": int(home.get("score", 0)),
             "is_red_zone": situation.get("isRedZone", False),
             "down_distance": situation.get("shortDownDistanceText", ""),
-            "last_play": situation.get("lastPlay", {}).get("text", "No recent play text")
+            "last_play": situation.get("lastPlay", {}).get("text", "No recent play text"),
         })
     return games
 
 
-# 4. Raw Agentic Loop (CCA-F Domain 1: Manual stop_reason & tool_use_id correlation)
-def evaluate_game_update(game_snapshot: dict, previous_snapshot: dict | None):
-    system_prompt = (
-        "You are an NFL Sunday Telemetry Agent. Compare the current game snapshot against "
-        "the previous snapshot. Always call `classify_game_event` first. Only call `dispatch_alert` "
-        "if a major event occurred (score change, red zone entry, 4th quarter <2:00, or game final)."
+def _clock_to_seconds(clock_str: str) -> float:
+    try:
+        if ":" in clock_str:
+            mins, secs = clock_str.split(":", 1)
+            return int(mins) * 60 + float(secs)
+        return float(clock_str)
+    except (ValueError, TypeError):
+        return 999.0
+
+
+# 3. Deterministic Regex + State-Diff Pre-Filter (ADR-007: Avoid LLM calls on routine plays)
+def _check_material_change(prev: dict | None, curr: dict) -> tuple[bool, str]:
+    curr_play = curr.get("last_play", "")
+
+    # Initial sighting on monitor startup: only wake Claude if already in a high-leverage moment
+    if prev is None:
+        if curr["is_red_zone"]:
+            return True, "startup_in_red_zone"
+        if curr["quarter"] >= 4 and _clock_to_seconds(curr["clock"]) <= 120:
+            return True, "startup_two_minute_drill"
+        if not PAT_PLAY_RE.search(curr_play) and HIGH_IMPACT_PLAY_RE.search(curr_play):
+            return True, "startup_high_impact_play"
+        return False, "initial_baseline"
+
+    # 1. Live game just ended
+    if prev["status"] == "In Progress" and curr["status"] != "In Progress":
+        return True, "game_final"
+
+    away_delta = curr["away_score"] - prev["away_score"]
+    home_delta = curr["home_score"] - prev["home_score"]
+    total_delta = abs(away_delta) + abs(home_delta)
+
+    # 2. Material score change (+2 safety/2pt, +3 FG, +6/+7/+8 TD); +1 PAT kicks fall through
+    if away_delta >= 2 or home_delta >= 2:
+        return True, f"score_change(+{max(away_delta, home_delta)})"
+
+    # 3. Newly entered opponent's red zone (False -> True)
+    if not prev["is_red_zone"] and curr["is_red_zone"]:
+        return True, "red_zone_entry"
+
+    # 4. Crossed into 4th-quarter / OT two-minute drill (>2:00 -> <=2:00)
+    prev_sec = _clock_to_seconds(prev["clock"])
+    curr_sec = _clock_to_seconds(curr["clock"])
+    if curr["quarter"] >= 4 and (prev["quarter"] < 4 or prev_sec > 120) and curr_sec <= 120:
+        return True, "two_minute_drill"
+
+    # 5. Regex scan on newly updated play-by-play text (turnovers, blocks, TDs, safeties)
+    if curr_play != prev.get("last_play", "") and not PAT_PLAY_RE.search(curr_play):
+        match = HIGH_IMPACT_PLAY_RE.search(curr_play)
+        if match:
+            return True, f"regex_match({match.group(1).lower()})"
+
+    if total_delta == 1 or PAT_PLAY_RE.search(curr_play):
+        return False, "routine_pat_kick"
+
+    return False, "routine_play"
+
+
+# 4. Isolated Per-Game Agent (CCA-F Domain 1 & 2: Context Isolation + Bounded State - ADR-004..007)
+class GameAgent:
+    SYSTEM_PROMPT = (
+        "You are a dedicated NFL Telemetry Agent assigned to a single live game. "
+        "Compare the Current state against the Previous state while checking Recent alerts already dispatched.\n"
+        "1. Always call `classify_game_event` first.\n"
+        "2. Only call `dispatch_alert` if a genuinely NEW high-urgency event occurred "
+        "(touchdown, lead change, initial red-zone entry, turnover, 4th quarter <2:00, or game final).\n"
+        "3. DEDUPLICATION & PAT RULE: Never re-alert on a scoring play or red-zone trip already covered "
+        "in `Recent alerts already dispatched`. A 1-point PAT kick (+1 score immediately following an "
+        "already-alerted touchdown) or subsequent downs within the same red-zone drive MUST be "
+        "classified as `ROUTINE_UPDATE` (`LOW`) with no alert."
     )
 
-    messages = [
-        {
-            "role": "user",
-            "content": (
-                f"Previous state: {json.dumps(previous_snapshot)}\n"
-                f"Current state: {json.dumps(game_snapshot)}"
+    def __init__(self, game_id: str, matchup: str, client: AsyncAnthropic):
+        self.game_id = game_id
+        self.matchup = matchup
+        self.client = client
+        self.prev_snapshot: dict | None = None
+        # Bounded structured memory: prevents duplicate/PAT echo alerts without growing messages[]
+        self.recent_alerts: deque[dict] = deque(maxlen=3)
+
+    def _execute_tool(self, name: str, tool_input: dict, snapshot: dict) -> str:
+        if name == "classify_game_event":
+            print(
+                f"  [CLASSIFIER | {MODEL_ID}] {tool_input['matchup']} -> "
+                f"{tool_input['event_type']} ({tool_input['urgency']})"
             )
-        }
-    ]
+            return json.dumps({"status": "classified", "recorded": tool_input})
 
-    # Force classify_game_event on the first turn (Domain 3: tool_choice)
-    next_tool_choice = {"type": "tool", "name": "classify_game_event"}
+        if name == "dispatch_alert":
+            alert_record = {
+                "quarter": snapshot["quarter"],
+                "clock": snapshot["clock"],
+                "score": f"{snapshot['away_score']}-{snapshot['home_score']}",
+                "headline": tool_input["headline"],
+            }
+            self.recent_alerts.append(alert_record)
+            print(f"\n🚨 [ALERT DISPATCHED via {tool_input['channel']} | {self.matchup}]")
+            print(f"   HEADLINE: {tool_input['headline']}")
+            print(f"   SUMMARY:  {tool_input['summary']}\n")
+            return json.dumps({"status": "sent", "timestamp": time.time()})
 
-    while True:
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=1024,
-            system=system_prompt,
-            tools=TOOLS,
-            tool_choice=next_tool_choice,
-            messages=messages
+        return json.dumps({"error": f"Unknown tool: {name}", "retryable": False})
+
+    async def process_snapshot(self, snapshot: dict, semaphore: asyncio.Semaphore) -> None:
+        is_live = snapshot["status"] == "In Progress"
+        just_finished = (
+            self.prev_snapshot is not None and self.prev_snapshot["status"] == "In Progress"
         )
 
-        # Relax tool_choice to 'auto' after the forced first classification
-        next_tool_choice = {"type": "auto"}
+        # Unchanged snapshot (e.g., commercial break) or already retired game
+        if not (is_live or just_finished) or snapshot == self.prev_snapshot:
+            return
 
-        # Append assistant's complete content blocks (preserves tool_use blocks)
-        messages.append({"role": "assistant", "content": response.content})
+        # Deterministic Python pre-filter (ADR-007): skip routine plays locally at 0 tokens
+        is_material, reason = _check_material_change(self.prev_snapshot, snapshot)
+        if not is_material:
+            print(f"  [PRE-FILTER] {self.matchup}: Skipped ({reason}) — 0 tokens")
+            self.prev_snapshot = snapshot
+            return
 
-        if response.stop_reason == "end_turn":
-            break
+        print(f"  [TRIGGER] {self.matchup}: {reason} -> invoking {MODEL_ID}")
+        async with semaphore:
+            await self._evaluate_update(snapshot, self.prev_snapshot)
 
-        if response.stop_reason == "tool_use":
-            tool_results = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    result_str = execute_tool(block.name, block.input)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,  # Exact ID correlation required by API
-                        "content": result_str
-                    })
-            messages.append({"role": "user", "content": tool_results})
+        # Update baseline only after evaluation succeeds so transient errors retry next poll
+        self.prev_snapshot = snapshot
+
+    async def _evaluate_update(self, game_snapshot: dict, previous_snapshot: dict | None) -> None:
+        messages = [
+            {
+                "role": "user",
+                "content": (
+                    f"Recent alerts already dispatched for {self.matchup}: "
+                    f"{json.dumps(list(self.recent_alerts))}\n"
+                    f"Previous state: {json.dumps(previous_snapshot)}\n"
+                    f"Current state: {json.dumps(game_snapshot)}"
+                ),
+            }
+        ]
+
+        # Force classify_game_event on Turn 1 (CCA-F Domain 3: tool_choice)
+        next_tool_choice: dict = {"type": "tool", "name": "classify_game_event"}
+
+        while True:
+            response = await self.client.messages.create(
+                model=MODEL_ID,
+                max_tokens=1024,
+                system=self.SYSTEM_PROMPT,
+                tools=TOOLS,
+                tool_choice=next_tool_choice,
+                messages=messages,
+            )
+
+            # Relax tool_choice to 'auto' after the forced first classification
+            next_tool_choice = {"type": "auto"}
+
+            # Append assistant's complete content blocks (preserves tool_use blocks & IDs)
+            messages.append({"role": "assistant", "content": response.content})
+
+            if response.stop_reason == "end_turn":
+                break
+            elif response.stop_reason == "tool_use":
+                tool_results = []
+                should_short_circuit = False
+                for block in response.content:
+                    if block.type == "tool_use":
+                        result_str = self._execute_tool(block.name, block.input, game_snapshot)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": block.id,  # Exact ID correlation required by API
+                            "content": result_str,
+                        })
+                        # ADR-008: Break after Turn 1 if classification does not warrant an alert
+                        if block.name == "classify_game_event":
+                            urgency = block.input.get("urgency")
+                            event_type = block.input.get("event_type")
+                            if urgency != "HIGH" or event_type == "ROUTINE_UPDATE":
+                                print(
+                                    f"  [SHORT-CIRCUIT] {self.matchup}: {event_type} ({urgency}) "
+                                    "-> breaking after Turn 1 (saved Turn 2)"
+                                )
+                                should_short_circuit = True
+
+                if should_short_circuit:
+                    break
+
+                messages.append({"role": "user", "content": tool_results})
+            else:
+                # Defensive guard for max_tokens, refusal, stop_sequence, or pause_turn (ADR-002)
+                print(
+                    f"  [WARN] {self.matchup}: Stopping loop on unhandled "
+                    f"stop_reason='{response.stop_reason}'"
+                )
+                break
 
 
-# 5. Polling Loop (with a simulated fallback if run on a non-Sunday)
-def run_monitor(poll_interval_sec: int = 30):
-    seen_states: dict[str, dict] = {}
-    print("Starting NFL Sunday Scoreboard Monitor...")
+# 5. Async Fan-Out Orchestrator (CCA-F Domain 1 & 4: Parallelism + Fault Isolation - ADR-004)
+async def run_monitor(poll_interval_sec: int = 30, max_concurrency: int = 8) -> None:
+    print(
+        f"Starting NFL Scoreboard Monitor "
+        f"(v2.2 | model={MODEL_ID} + Regex Pre-Filter + Turn-1 Short-Circuit)..."
+    )
 
-    games = fetch_nfl_games()
+    games = await asyncio.to_thread(fetch_nfl_games)
     live_games = [g for g in games if g["status"] == "In Progress"]
 
-    # If no games are currently live (e.g., Monday/Tuesday), run a realistic simulation
     if not live_games:
-        print("No games currently 'In Progress'. Running simulated 4th-quarter Chiefs @ Bills drive...\n")
-        prev = {
-            "game_id": "401772999", "matchup": "KC @ BUF", "status": "In Progress",
-            "quarter": 4, "clock": "1:54", "away_score": 24, "home_score": 27,
-            "is_red_zone": False, "down_distance": "2nd & 8 at BUF 34",
-            "last_play": "P. Mahomes pass short middle to T. Kelce for 11 yards."
-        }
-        curr = {
-            "game_id": "401772999", "matchup": "KC @ BUF", "status": "In Progress",
-            "quarter": 4, "clock": "1:18", "away_score": 31, "home_score": 27,
-            "is_red_zone": False, "down_distance": "",
-            "last_play": "P. Mahomes pass deep right to X. Worthy for 23 yards, TOUCHDOWN."
-        }
-        evaluate_game_update(curr, prev)
+        print(
+            f"Fetched {len(games)} scheduled/completed games, none currently 'In Progress'. Exiting."
+        )
         return
 
-    while True:
-        for game in fetch_nfl_games():
-            gid = game["game_id"]
-            prev = seen_states.get(gid)
-            if prev != game:
-                evaluate_game_update(game, prev)
-                seen_states[gid] = game
-        time.sleep(poll_interval_sec)
+    agents: dict[str, GameAgent] = {}
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async with AsyncAnthropic() as client:
+        while True:
+            # Lazily spawn a dedicated GameAgent for any newly active game_id
+            for game in games:
+                gid = game["game_id"]
+                if game["status"] == "In Progress" and gid not in agents:
+                    agents[gid] = GameAgent(gid, game["matchup"], client)
+                    print(f"  [SPAWNED] GameAgent for {game['matchup']} (game_id={gid})")
+
+            # Fan out concurrently across all tracked games with per-agent fault isolation
+            tracked_games = [g for g in games if g["game_id"] in agents]
+            tasks = [
+                agents[g["game_id"]].process_snapshot(g, semaphore)
+                for g in tracked_games
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for game, result in zip(tracked_games, results):
+                if isinstance(result, Exception):
+                    print(f"  [ERROR] GameAgent {game['matchup']} failed: {result}")
+
+            if not any(g["status"] == "In Progress" for g in games):
+                print("All tracked live games have concluded. Exiting.")
+                break
+
+            await asyncio.sleep(poll_interval_sec)
+            games = await asyncio.to_thread(fetch_nfl_games)
 
 
 if __name__ == "__main__":
-    run_monitor()
+    try:
+        asyncio.run(run_monitor())
+    except KeyboardInterrupt:
+        print("\nMonitor stopped by user.")
