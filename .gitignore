@@ -4,3 +4,5 @@ __pycache__/
 .env
 *.pdf
 NFL/ccaf_session_history.txt
+NFL/medium_article_review.txt
+NFL/part2.txt

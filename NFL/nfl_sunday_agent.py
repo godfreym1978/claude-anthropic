@@ -6,11 +6,17 @@ import urllib.request
 from collections import deque
 from anthropic import AsyncAnthropic
 
+from quarter_summary_agent import QuarterSummaryAgent, SUMMARY_MODEL_ID, detect_new_milestone
+from vault_config import fetch_anthropic_api_key
+
 # Public ESPN NFL Scoreboard endpoint (no API key required)
 ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 
-# Cost-optimized model policy (ADR-006: Haiku exclusively)
-MODEL_ID = "claude-haiku-4-5"
+# Economical model policy (ADR-006, ADR-010: Haiku 4.5 for live alerts; sub-agent shares Haiku 4.5)
+LIVE_ALERT_MODEL_ID = "claude-haiku-4-5"
+
+# Active non-terminal ESPN game statuses (stays alive across quarter breaks & halftime)
+ACTIVE_GAME_STATUSES = {"In Progress", "End of Period", "Halftime", "Delayed"}
 
 # Deterministic Regex Gates (ADR-007: Filter routine plays & PATs at 0 tokens)
 PAT_PLAY_RE = re.compile(r"\bextra point is (?:good|no good)\b", re.IGNORECASE)
@@ -19,7 +25,7 @@ HIGH_IMPACT_PLAY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 1. Define Tools (CCA-F Domain 3 & 4: Strict JSON Schemas + Clear Boundaries)
+# 1. Define Real-Time Alert Tools (CCA-F Domain 3 & 4: Strict JSON Schemas + Clear Boundaries)
 TOOLS = [
     {
         "name": "classify_game_event",
@@ -79,6 +85,10 @@ TOOLS = [
 ]
 
 
+def is_game_active(status: str) -> bool:
+    return status in ACTIVE_GAME_STATUSES
+
+
 # 2. Fetch Live ESPN Scoreboard Snapshot (Deterministic Ingestion - ADR-001)
 def fetch_nfl_games() -> list[dict]:
     req = urllib.request.Request(ESPN_SCOREBOARD_URL, headers={"User-Agent": "Mozilla/5.0"})
@@ -132,8 +142,8 @@ def _check_material_change(prev: dict | None, curr: dict) -> tuple[bool, str]:
             return True, "startup_high_impact_play"
         return False, "initial_baseline"
 
-    # 1. Live game just ended
-    if prev["status"] == "In Progress" and curr["status"] != "In Progress":
+    # 1. Active game just reached Final
+    if is_game_active(prev["status"]) and curr["status"].startswith("Final"):
         return True, "game_final"
 
     away_delta = curr["away_score"] - prev["away_score"]
@@ -163,10 +173,13 @@ def _check_material_change(prev: dict | None, curr: dict) -> tuple[bool, str]:
     if total_delta == 1 or PAT_PLAY_RE.search(curr_play):
         return False, "routine_pat_kick"
 
+    if curr["status"] in {"End of Period", "Halftime"}:
+        return False, "period_break"
+
     return False, "routine_play"
 
 
-# 4. Isolated Per-Game Agent (CCA-F Domain 1 & 2: Context Isolation + Bounded State - ADR-004..007)
+# 4. Isolated Per-Game Agent + Sub-Agent Delegation (ADR-004..011)
 class GameAgent:
     SYSTEM_PROMPT = (
         "You are a dedicated NFL Telemetry Agent assigned to a single live game. "
@@ -180,18 +193,25 @@ class GameAgent:
         "classified as `ROUTINE_UPDATE` (`LOW`) with no alert."
     )
 
-    def __init__(self, game_id: str, matchup: str, client: AsyncAnthropic):
+    def __init__(
+        self,
+        game_id: str,
+        matchup: str,
+        client: AsyncAnthropic,
+        summary_agent: QuarterSummaryAgent,
+    ):
         self.game_id = game_id
         self.matchup = matchup
         self.client = client
+        self.summary_agent = summary_agent
         self.prev_snapshot: dict | None = None
-        # Bounded structured memory: prevents duplicate/PAT echo alerts without growing messages[]
         self.recent_alerts: deque[dict] = deque(maxlen=3)
+        self.completed_milestones: set[str] = set()
 
     def _execute_tool(self, name: str, tool_input: dict, snapshot: dict) -> str:
         if name == "classify_game_event":
             print(
-                f"  [CLASSIFIER | {MODEL_ID}] {tool_input['matchup']} -> "
+                f"  [CLASSIFIER | {LIVE_ALERT_MODEL_ID}] {tool_input['matchup']} -> "
                 f"{tool_input['event_type']} ({tool_input['urgency']})"
             )
             return json.dumps({"status": "classified", "recorded": tool_input})
@@ -211,28 +231,51 @@ class GameAgent:
 
         return json.dumps({"error": f"Unknown tool: {name}", "retryable": False})
 
+    async def _guarded_play_eval(
+        self, snapshot: dict, prev: dict | None, semaphore: asyncio.Semaphore
+    ) -> None:
+        async with semaphore:
+            await self._evaluate_update(snapshot, prev)
+
+    async def _guarded_milestone_summary(
+        self, snapshot: dict, milestone: str, semaphore: asyncio.Semaphore
+    ) -> None:
+        async with semaphore:
+            await self.summary_agent.generate_summary(snapshot, milestone)
+
     async def process_snapshot(self, snapshot: dict, semaphore: asyncio.Semaphore) -> None:
-        is_live = snapshot["status"] == "In Progress"
+        active = is_game_active(snapshot["status"])
         just_finished = (
-            self.prev_snapshot is not None and self.prev_snapshot["status"] == "In Progress"
+            self.prev_snapshot is not None
+            and is_game_active(self.prev_snapshot["status"])
+            and snapshot["status"].startswith("Final")
         )
 
-        # Unchanged snapshot (e.g., commercial break) or already retired game
-        if not (is_live or just_finished) or snapshot == self.prev_snapshot:
+        if not (active or just_finished) or snapshot == self.prev_snapshot:
             return
 
-        # Deterministic Python pre-filter (ADR-007): skip routine plays locally at 0 tokens
+        coros = []
+
+        # Path B (ADR-010): Check if a new quarter/halftime/final milestone was reached
+        milestone = detect_new_milestone(
+            self.prev_snapshot, snapshot, self.completed_milestones
+        )
+        if milestone is not None:
+            coros.append(self._guarded_milestone_summary(snapshot, milestone, semaphore))
+
+        # Path A (ADR-007): Deterministic Python pre-filter for real-time play alerts
         is_material, reason = _check_material_change(self.prev_snapshot, snapshot)
-        if not is_material:
+        if is_material:
+            print(f"  [TRIGGER] {self.matchup}: {reason} -> invoking {LIVE_ALERT_MODEL_ID}")
+            coros.append(self._guarded_play_eval(snapshot, self.prev_snapshot, semaphore))
+        elif milestone is None:
             print(f"  [PRE-FILTER] {self.matchup}: Skipped ({reason}) — 0 tokens")
-            self.prev_snapshot = snapshot
-            return
 
-        print(f"  [TRIGGER] {self.matchup}: {reason} -> invoking {MODEL_ID}")
-        async with semaphore:
-            await self._evaluate_update(snapshot, self.prev_snapshot)
+        if coros:
+            # At FINAL, both GameAgent upset evaluation and QuarterSummaryAgent box-score card run concurrently
+            await asyncio.gather(*coros)
 
-        # Update baseline only after evaluation succeeds so transient errors retry next poll
+        # Update baseline only after evaluations succeed so transient errors retry next poll
         self.prev_snapshot = snapshot
 
     async def _evaluate_update(self, game_snapshot: dict, previous_snapshot: dict | None) -> None:
@@ -253,7 +296,7 @@ class GameAgent:
 
         while True:
             response = await self.client.messages.create(
-                model=MODEL_ID,
+                model=LIVE_ALERT_MODEL_ID,
                 max_tokens=1024,
                 system=self.SYSTEM_PROMPT,
                 tools=TOOLS,
@@ -304,32 +347,36 @@ class GameAgent:
                 break
 
 
-# 5. Async Fan-Out Orchestrator (CCA-F Domain 1 & 4: Parallelism + Fault Isolation - ADR-004)
+# 5. Async Fan-Out Orchestrator (CCA-F Domain 1 & 4: Parallelism + Sub-Agent Routing - ADR-004..011)
 async def run_monitor(poll_interval_sec: int = 30, max_concurrency: int = 8) -> None:
     print(
         f"Starting NFL Scoreboard Monitor "
-        f"(v2.2 | model={MODEL_ID} + Regex Pre-Filter + Turn-1 Short-Circuit)..."
+        f"(v3.0 | alerts={LIVE_ALERT_MODEL_ID}, summaries={SUMMARY_MODEL_ID}, secrets=Vault KV v2)..."
     )
 
-    games = await asyncio.to_thread(fetch_nfl_games)
-    live_games = [g for g in games if g["status"] == "In Progress"]
+    api_key = await asyncio.to_thread(fetch_anthropic_api_key)
 
-    if not live_games:
+    games = await asyncio.to_thread(fetch_nfl_games)
+    active_games = [g for g in games if is_game_active(g["status"])]
+
+    if not active_games:
         print(
-            f"Fetched {len(games)} scheduled/completed games, none currently 'In Progress'. Exiting."
+            f"Fetched {len(games)} scheduled/completed games, none currently active. Exiting."
         )
         return
 
     agents: dict[str, GameAgent] = {}
     semaphore = asyncio.Semaphore(max_concurrency)
 
-    async with AsyncAnthropic() as client:
+    async with AsyncAnthropic(api_key=api_key) as client:
+        summary_subagent = QuarterSummaryAgent(client)
+
         while True:
             # Lazily spawn a dedicated GameAgent for any newly active game_id
             for game in games:
                 gid = game["game_id"]
-                if game["status"] == "In Progress" and gid not in agents:
-                    agents[gid] = GameAgent(gid, game["matchup"], client)
+                if is_game_active(game["status"]) and gid not in agents:
+                    agents[gid] = GameAgent(gid, game["matchup"], client, summary_subagent)
                     print(f"  [SPAWNED] GameAgent for {game['matchup']} (game_id={gid})")
 
             # Fan out concurrently across all tracked games with per-agent fault isolation
@@ -344,7 +391,7 @@ async def run_monitor(poll_interval_sec: int = 30, max_concurrency: int = 8) -> 
                 if isinstance(result, Exception):
                     print(f"  [ERROR] GameAgent {game['matchup']} failed: {result}")
 
-            if not any(g["status"] == "In Progress" for g in games):
+            if not any(is_game_active(g["status"]) for g in games):
                 print("All tracked live games have concluded. Exiting.")
                 break
 
