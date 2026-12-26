@@ -1,20 +1,19 @@
-"""Modular HashiCorp Vault KV v2 secret loader (ADR-009).
-
-Automatically loads Vault bootstrap connection variables (VAULT_ADDR, VAULT_TOKEN, etc.)
-from NFL/.env (or shell environment) and fetches ANTHROPIC_API_KEY directly into memory
-at agent startup using Python's standard library (zero extra pip dependencies).
-
-Required variables (in NFL/.env or shell environment):
-  VAULT_ADDR          e.g., "http://kumaster:8200"
-  VAULT_TOKEN         Vault authentication token with read access to the secret path
-
-Optional variables (in NFL/.env or shell environment):
-  VAULT_MOUNT         KV v2 mount name (default: "secret")
-  VAULT_SECRET_PATH   Secret path inside the mount (default: "nfl-agent")
-  VAULT_SECRET_KEY    JSON key holding the Anthropic API key (default: "ANTHROPIC_API_KEY")
-  VAULT_NAMESPACE     Vault Enterprise namespace header, if applicable
-  VAULT_CACERT        Path to custom CA certificate bundle for homelab HTTPS Vault
-  VAULT_SKIP_VERIFY   Set to "1" or "true" to allow self-signed homelab TLS certs
+"""
+================================================================================
+Module:       vault_config.py
+Role:         Zero-Dependency HashiCorp Vault KV v2 Secret Loader
+Spec / ADRs:  NFL/SPEC.md (v3.0 | ADR-009)
+Model:        None (Deterministic Infrastructure Helper)
+Integrations: HashiCorp Vault KV v2 HTTP API (/v1/<mount>/data/<path>), NFL/.env
+Description:  Reads Vault bootstrap connection settings (VAULT_ADDR, VAULT_TOKEN,
+              and optional VAULT_MOUNT / VAULT_SECRET_PATH / TLS flags) from
+              git-ignored NFL/.env or shell env, and fetches ANTHROPIC_API_KEY
+              directly into memory at startup with masked console logging.
+              Includes a `--setup` CLI flag to validate token policies, check
+              mounts, store ANTHROPIC_API_KEY via hidden input, and verify read.
+Usage:        python3 NFL/vault_config.py --setup   # One-time secret bootstrap
+              python3 NFL/vault_config.py           # Read-back connectivity check
+================================================================================
 """
 
 import argparse

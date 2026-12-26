@@ -1,15 +1,21 @@
-"""Isolated Quarter / Halftime / Final Summary Sub-Agent (ADR-010, ADR-011).
-
-Runs on claude-haiku-4-5 in a quarantined messages[] context only when a live NFL
-game reaches one of four milestones: END_Q1, HALFTIME, END_Q3, or FINAL.
-
-Demonstrates three core CCA-F exam capabilities:
-  1. Sub-agent context quarantine & economical model right-sizing (Haiku 4.5 handles
-     structured stat cards once Python trims the boxscore; Sonnet reserved for long-form Part 3 recaps)
-  2. On-demand lookup tool (`get_game_boxscore`) with aggressive Python payload trimming
-     (~200 KB raw ESPN summary JSON -> ~300 tokens of Passing, Rushing, and Receiving leaders)
-  3. Structured tool error recovery (`"is_error": True` in `tool_result`) so Claude never
-     fabricates player stats when an upstream API times out or lacks box-score data.
+"""
+================================================================================
+Module:       quarter_summary_agent.py
+Role:         Isolated Milestone Box-Score Sub-Agent (QuarterSummaryAgent)
+Spec / ADRs:  NFL/SPEC.md (v3.0 | ADR-010, ADR-011)
+Model:        claude-haiku-4-5 (via AsyncAnthropic, quarantined messages[] loop)
+Integrations: ESPN Game Summary REST API (/summary?event=<game_id>),
+              invoked by nfl_sunday_agent.py (or standalone CLI flags)
+Description:  Triggered at most once per game on END_Q1, HALFTIME, END_Q3, and
+              FINAL milestones. Demonstrates CCA-F retrieval-tool chaining
+              (`get_game_boxscore`), ~99.9% Python payload trimming (~650 KB raw
+              ESPN JSON -> ~500 bytes of Passing, Lead Rusher, and Lead Receiver
+              stats), and structured tool error recovery (`"is_error": True`) so
+              Claude never fabricates player statistics on upstream failures.
+Usage:        python3 -u NFL/quarter_summary_agent.py --list-games
+              python3 -u NFL/quarter_summary_agent.py --test-latest
+              python3 -u NFL/quarter_summary_agent.py --test-error
+================================================================================
 """
 
 import argparse

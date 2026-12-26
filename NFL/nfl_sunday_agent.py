@@ -1,3 +1,20 @@
+"""
+================================================================================
+Module:       nfl_sunday_agent.py
+Role:         Primary Async Orchestrator & Real-Time Play Alerter (GameAgent)
+Spec / ADRs:  NFL/SPEC.md (v3.0 | ADR-001..ADR-010)
+Model:        claude-haiku-4-5 (via AsyncAnthropic)
+Integrations: ESPN Scoreboard REST API, vault_config.py, quarter_summary_agent.py
+Description:  Polls ESPN's live NFL scoreboard every 30s, loads ANTHROPIC_API_KEY
+              into memory from HashiCorp Vault KV v2, pre-filters routine plays
+              and +1 PAT kicks locally in Python at 0 tokens, dispatches live
+              high-urgency play alerts (with Turn-1 short-circuiting & bounded
+              3-alert deduplication), and delegates END_Q1 / HALFTIME / END_Q3 /
+              FINAL milestones concurrently to QuarterSummaryAgent.
+Usage:        python3 -u NFL/nfl_sunday_agent.py
+================================================================================
+"""
+
 import asyncio
 import json
 import re
