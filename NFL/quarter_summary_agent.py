@@ -1,17 +1,18 @@
 """
 ================================================================================
 Module:       quarter_summary_agent.py
-Role:         Isolated Milestone Box-Score Sub-Agent (QuarterSummaryAgent)
-Spec / ADRs:  NFL/SPEC.md (v3.0 | ADR-010, ADR-011)
+Role:         Isolated Milestone Tabular Box-Score Sub-Agent (QuarterSummaryAgent)
+Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-010, ADR-011, ADR-017)
 Model:        claude-haiku-4-5 (via AsyncAnthropic, quarantined messages[] loop)
 Integrations: ESPN Game Summary REST API (/summary?event=<game_id>),
-              invoked by nfl_sunday_agent.py (or standalone CLI flags)
+              invoked by nfl_sunday_agent.py (publishes QUARTER_SUMMARY to Kafka)
 Description:  Triggered at most once per game on END_Q1, HALFTIME, END_Q3, and
               FINAL milestones. Demonstrates CCA-F retrieval-tool chaining
               (`get_game_boxscore`), ~99.9% Python payload trimming (~650 KB raw
               ESPN JSON -> ~500 bytes of Passing, Lead Rusher, and Lead Receiver
-              stats), and structured tool error recovery (`"is_error": True`) so
-              Claude never fabricates player statistics on upstream failures.
+              stats), aligned ASCII Quarter Linescore & Team Leaders tables, and
+              structured tool error recovery (`"is_error": True`) so Claude never
+              fabricates player statistics on upstream failures.
 Usage:        python3 -u NFL/quarter_summary_agent.py --list-games
               python3 -u NFL/quarter_summary_agent.py --test-latest
               python3 -u NFL/quarter_summary_agent.py --test-error
@@ -247,6 +248,69 @@ def fetch_trimmed_boxscore(game_id: str) -> dict:
     return result
 
 
+def format_ascii_table(
+    headers: list[str],
+    rows: list[list[str]],
+    right_align_cols: set[int] | None = None,
+    indent: str = "   ",
+) -> str:
+    """Render an aligned ASCII grid table for terminal quarter cards and footnotes."""
+    right_cols = right_align_cols or set()
+    widths = [
+        max(len(str(headers[i])), *(len(str(row[i])) for row in rows))
+        for i in range(len(headers))
+    ]
+    border = indent + "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    def _fmt_row(cells: list[str], align_numbers: bool) -> str:
+        formatted = []
+        for idx, val in enumerate(cells):
+            text = str(val)
+            if align_numbers and idx in right_cols:
+                formatted.append(f" {text:>{widths[idx]}} ")
+            else:
+                formatted.append(f" {text:<{widths[idx]}} ")
+        return indent + "|" + "|".join(formatted) + "|"
+
+    lines = [border, _fmt_row(headers, align_numbers=False), border]
+    for row in rows:
+        lines.append(_fmt_row(row, align_numbers=True))
+    lines.append(border)
+    return "\n".join(lines)
+
+
+def build_linescore_table_data(
+    snapshot: dict, boxscore: dict | None
+) -> tuple[list[str], list[list[str]]]:
+    """Build (headers, rows) for Quarter-by-Quarter Linescore (`Team | Q1..Q4 | Total/Final`)."""
+    away_abbr, _, home_abbr = snapshot.get("matchup", "AWAY @ HOME").partition(" @ ")
+    away_label = away_abbr or "AWAY"
+    home_label = home_abbr or "HOME"
+
+    teams = (boxscore or {}).get("teams", {})
+    away_q: list[int] = teams.get(away_label, {}).get("quarter_scores", [])
+    home_q: list[int] = teams.get(home_label, {}).get("quarter_scores", [])
+
+    num_periods = max(4, len(away_q), len(home_q))
+    period_headers = ["Q1", "Q2", "Q3", "Q4"]
+    if num_periods == 5:
+        period_headers.append("OT")
+    elif num_periods > 5:
+        period_headers.extend(f"OT{i - 3}" for i in range(4, num_periods))
+
+    total_header = "Final" if str(snapshot.get("status", "")).startswith("Final") else "Total"
+    headers = ["Team", *period_headers, total_header]
+
+    away_cells = [str(away_q[i]) if i < len(away_q) else "-" for i in range(num_periods)]
+    home_cells = [str(home_q[i]) if i < len(home_q) else "-" for i in range(num_periods)]
+
+    rows = [
+        [away_label, *away_cells, str(snapshot.get("away_score", 0))],
+        [home_label, *home_cells, str(snapshot.get("home_score", 0))],
+    ]
+    return headers, rows
+
+
 class QuarterSummaryAgent:
     """Isolated Haiku 4.5 sub-agent for quarter, halftime, and final box-score recaps."""
 
@@ -265,7 +329,9 @@ class QuarterSummaryAgent:
         self.client = client
         self.simulate_boxscore_error = simulate_boxscore_error
 
-    async def _execute_tool(self, name: str, tool_input: dict) -> tuple[str, bool]:
+    async def _execute_tool(
+        self, name: str, tool_input: dict, snapshot: dict, turn_context: dict
+    ) -> tuple[str, bool]:
         """Execute sub-agent tool and return (content_str, is_error)."""
         if name == "get_game_boxscore":
             gid = tool_input["game_id"]
@@ -273,6 +339,7 @@ class QuarterSummaryAgent:
                 if self.simulate_boxscore_error:
                     raise BoxscoreFetchError("Simulated ESPN summary timeout (--test-error)")
                 boxscore = await asyncio.to_thread(fetch_trimmed_boxscore, gid)
+                turn_context["boxscore"] = boxscore
                 return json.dumps(boxscore), False
             except BoxscoreFetchError as exc:
                 print(f"  [WARN | SUB-AGENT] Boxscore tool error ({exc}) -> returning is_error=True")
@@ -287,26 +354,62 @@ class QuarterSummaryAgent:
             away_abbr, _, home_abbr = tool_input["matchup"].partition(" @ ")
             away_label = away_abbr or "AWAY"
             home_label = home_abbr or "HOME"
+
+            ls_headers, ls_rows = build_linescore_table_data(
+                snapshot, turn_context.get("boxscore")
+            )
+            ls_right_cols = set(range(1, len(ls_headers)))
+
+            leader_headers = ["Team", "QB Passing", "Lead Rusher", "Lead Receiver"]
+            leader_rows = [
+                [
+                    away_label,
+                    tool_input["away_qb_stats"],
+                    tool_input["away_lead_rusher"],
+                    tool_input["away_lead_receiver"],
+                ],
+                [
+                    home_label,
+                    tool_input["home_qb_stats"],
+                    tool_input["home_lead_rusher"],
+                    tool_input["home_lead_receiver"],
+                ],
+            ]
+
             print(
                 f"\n📊 [{tool_input['milestone']} SUMMARY | {tool_input['matchup']} | "
                 f"{tool_input['score_line']}]"
             )
-            print(f"   {away_label} QB:   {tool_input['away_qb_stats']}")
-            print(f"   {away_label} RUSH: {tool_input['away_lead_rusher']}")
-            print(f"   {away_label} REC:  {tool_input['away_lead_receiver']}")
-            print(f"   {home_label} QB:   {tool_input['home_qb_stats']}")
-            print(f"   {home_label} RUSH: {tool_input['home_lead_rusher']}")
-            print(f"   {home_label} REC:  {tool_input['home_lead_receiver']}")
+            print(format_ascii_table(ls_headers, ls_rows, right_align_cols=ls_right_cols))
+            print(format_ascii_table(leader_headers, leader_rows))
             print(f"   RECAP: {tool_input['storyline']}\n")
+
+            turn_context["summary_card"] = {
+                "milestone": tool_input["milestone"],
+                "matchup": tool_input["matchup"],
+                "score_line": tool_input["score_line"],
+                "away_team": away_label,
+                "home_team": home_label,
+                "linescore_headers": ls_headers,
+                "linescore_rows": ls_rows,
+                "away_qb_stats": tool_input["away_qb_stats"],
+                "away_lead_rusher": tool_input["away_lead_rusher"],
+                "away_lead_receiver": tool_input["away_lead_receiver"],
+                "home_qb_stats": tool_input["home_qb_stats"],
+                "home_lead_rusher": tool_input["home_lead_rusher"],
+                "home_lead_receiver": tool_input["home_lead_receiver"],
+                "storyline": tool_input["storyline"],
+            }
             return json.dumps({"status": "summary_dispatched"}), False
 
         return f"Unknown tool: {name}", True
 
-    async def generate_summary(self, snapshot: dict, milestone: str) -> None:
+    async def generate_summary(self, snapshot: dict, milestone: str) -> dict | None:
         print(
             f"  [SUB-AGENT] Spawning QuarterSummaryAgent ({SUMMARY_MODEL_ID}) "
             f"for {snapshot['matchup']} -> {milestone}"
         )
+        turn_context: dict = {}
         messages = [
             {
                 "role": "user",
@@ -317,7 +420,7 @@ class QuarterSummaryAgent:
             }
         ]
 
-        # Force lookup tool on Turn 1; relax to auto on Turn 2
+        # Force lookup tool on Turn 1; force dispatch_quarter_summary on Turn 2
         next_tool_choice: dict = {"type": "tool", "name": "get_game_boxscore"}
 
         while True:
@@ -329,7 +432,6 @@ class QuarterSummaryAgent:
                 tool_choice=next_tool_choice,
                 messages=messages,
             )
-            next_tool_choice = {"type": "auto"}
             messages.append({"role": "assistant", "content": response.content})
 
             if response.stop_reason == "end_turn":
@@ -337,9 +439,14 @@ class QuarterSummaryAgent:
             elif response.stop_reason == "tool_use":
                 tool_results = []
                 summary_sent = False
+                called_boxscore = False
                 for block in response.content:
                     if block.type == "tool_use":
-                        content_str, is_err = await self._execute_tool(block.name, block.input)
+                        if block.name == "get_game_boxscore":
+                            called_boxscore = True
+                        content_str, is_err = await self._execute_tool(
+                            block.name, block.input, snapshot, turn_context
+                        )
                         result_block: dict = {
                             "type": "tool_result",
                             "tool_use_id": block.id,
@@ -354,6 +461,11 @@ class QuarterSummaryAgent:
                 # Once the summary card has been dispatched, short-circuit Turn 3 to save tokens
                 if summary_sent:
                     break
+                next_tool_choice = (
+                    {"type": "tool", "name": "dispatch_quarter_summary"}
+                    if called_boxscore
+                    else {"type": "auto"}
+                )
                 messages.append({"role": "user", "content": tool_results})
             else:
                 print(
@@ -361,6 +473,8 @@ class QuarterSummaryAgent:
                     f"unhandled stop_reason='{response.stop_reason}'"
                 )
                 break
+
+        return turn_context.get("summary_card")
 
 
 def _fetch_sample_scoreboard_game(game_id: str | None = None) -> tuple[dict, str]:
