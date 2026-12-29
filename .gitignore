@@ -9,5 +9,8 @@ NFL/part2.txt
 NFL/part2_review.txt
 NFL/part3.txt
 NFL/part3_review.txt
+NFL/part4.txt
+NFL/*.png
+NFL/*.jpg
 NFL/bulletins/
 kafka-ui.yaml
