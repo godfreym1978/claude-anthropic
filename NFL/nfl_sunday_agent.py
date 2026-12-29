@@ -2,7 +2,7 @@
 ================================================================================
 Module:       nfl_sunday_agent.py
 Role:         Single Coordinating Async Orchestrator & Multi-Agent Newsroom
-Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-001..ADR-017)
+Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-001..ADR-018)
 Models:       claude-haiku-4-5 (GameAgent live alerts + QuarterSummaryAgent tables)
               claude-sonnet-4-6 (SportscasterAgent 3-paragraph prose + footnote)
 Integrations: ESPN Scoreboard REST API, vault_config.py (Vault KV v2 secrets),
@@ -120,14 +120,25 @@ TOOLS = [
 ]
 
 
+# -----------------------------------------------------------------------------
+# Live Game Lifecycle Filter
+# Treats any kicked-off NFL game that has not reached "Final" (including quarter
+# breaks, Halftime, Two-Minute Warning, and Overtime) as actively monitored.
+# -----------------------------------------------------------------------------
 def is_game_active(status: str) -> bool:
+    """Return True if an ESPN game has started and has not yet reached Final."""
     if not status or status in INACTIVE_PREGAME_STATUSES:
         return False
     return not status.startswith("Final")
 
 
-# 2. Fetch Live ESPN Scoreboard Snapshot (Deterministic Ingestion - ADR-001)
+# -----------------------------------------------------------------------------
+# Deterministic ESPN Scoreboard Poller (ADR-001)
+# Fetches the weekly NFL scoreboard snapshot in one lightweight HTTP call (0 LLM
+# tokens) and extracts score, clock, red-zone status, and last-play text.
+# -----------------------------------------------------------------------------
 def fetch_nfl_games() -> list[dict]:
+    """Poll ESPN's public NFL scoreboard API and return normalized game snapshots."""
     req = urllib.request.Request(ESPN_SCOREBOARD_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -155,7 +166,13 @@ def fetch_nfl_games() -> list[dict]:
     return games
 
 
+# -----------------------------------------------------------------------------
+# Game Clock Parser (`MM:SS` -> Seconds)
+# Converts display clock strings (e.g., "1:54") into numeric seconds so Python
+# can deterministically detect 4th-quarter Two-Minute Drill entries.
+# -----------------------------------------------------------------------------
 def _clock_to_seconds(clock_str: str) -> float:
+    """Convert an ESPN `MM:SS` game clock string into total remaining seconds."""
     try:
         if ":" in clock_str:
             mins, secs = clock_str.split(":", 1)
@@ -165,8 +182,13 @@ def _clock_to_seconds(clock_str: str) -> float:
         return 999.0
 
 
-# 3. Deterministic Regex + State-Diff Pre-Filter (ADR-007: Avoid LLM calls on routine plays)
+# -----------------------------------------------------------------------------
+# Zero-Token Python Pre-Filter Gate (ADR-007)
+# Filters out ~85% of routine plays and +1 PAT extra-point kicks locally in
+# Python so Claude Haiku 4.5 is only called on genuine high-impact moments.
+# -----------------------------------------------------------------------------
 def _check_material_change(prev: dict | None, curr: dict) -> tuple[bool, str]:
+    """Return (should_invoke_llm, trigger_reason) by comparing consecutive snapshots."""
     curr_play = curr.get("last_play", "")
 
     if prev is None:
@@ -250,7 +272,13 @@ class GameAgent:
         self.recent_alerts: list[dict] = []
         self.completed_milestones: set[str] = set()
 
+    # -------------------------------------------------------------------------
+    # Crash-Proof Redis State Hydration (ADR-012)
+    # Restores last snapshot, bounded 3-alert memory, and completed milestones
+    # from Redis on first poll so mid-game restarts pick up without amnesia.
+    # -------------------------------------------------------------------------
     async def hydrate_from_redis(self) -> None:
+        """Load persisted per-game state from Redis once when the agent attaches."""
         if self._hydrated:
             return
         self.prev_snapshot = await self.state_store.get_prev_snapshot(self.game_id)
@@ -265,7 +293,13 @@ class GameAgent:
                 f"milestones={sorted(self.completed_milestones)}, recent_alerts={len(self.recent_alerts)})"
             )
 
+    # -------------------------------------------------------------------------
+    # Live Alert Tool Executor (`classify_game_event` & `dispatch_alert`)
+    # Logs event classifications on Turn 1; when HIGH-urgency alerts fire on
+    # Turn 2, records the alert in Redis and streams PLAY_HIGHLIGHT to Kafka.
+    # -------------------------------------------------------------------------
     async def _execute_tool(self, name: str, tool_input: dict, snapshot: dict) -> str:
+        """Execute live alerting tool call, persist to Redis, and append to Kafka."""
         if name == "classify_game_event":
             self._last_classification = tool_input
             print(
@@ -311,15 +345,22 @@ class GameAgent:
 
         return json.dumps({"error": f"Unknown tool: {name}", "retryable": False})
 
+    # -------------------------------------------------------------------------
+    # Concurrency-Guarded Sub-Task Wrappers
+    # Bound simultaneous Anthropic API requests across an 8+ game Sunday slate
+    # using a shared asyncio.Semaphore, and stream QUARTER_SUMMARY cards to Kafka.
+    # -------------------------------------------------------------------------
     async def _guarded_play_eval(
         self, snapshot: dict, prev: dict | None, semaphore: asyncio.Semaphore
     ) -> None:
+        """Run real-time Haiku 4.5 play evaluation under the concurrency semaphore."""
         async with semaphore:
             await self._evaluate_update(snapshot, prev)
 
     async def _guarded_milestone_summary(
         self, snapshot: dict, milestone: str, semaphore: asyncio.Semaphore
     ) -> None:
+        """Run QuarterSummaryAgent under the semaphore and publish card to Kafka."""
         async with semaphore:
             summary_card = await self.summary_agent.generate_summary(snapshot, milestone)
         if summary_card is not None:
@@ -330,6 +371,11 @@ class GameAgent:
                 summary_card,
             )
 
+    # -------------------------------------------------------------------------
+    # Non-Blocking 30-Second Post-Final Bulletin Scheduler (ADR-015)
+    # Sleeps 30s in the background after FINAL (letting ESPN settle final-play
+    # box-score stats while other live games keep polling), then invokes Sonnet.
+    # -------------------------------------------------------------------------
     async def _delayed_postgame_bulletin(
         self, snapshot: dict, semaphore: asyncio.Semaphore, delay_sec: int = POSTGAME_SETTLE_DELAY_SEC
     ) -> None:
@@ -358,6 +404,7 @@ class GameAgent:
     def _schedule_postgame_bulletin(
         self, snapshot: dict, semaphore: asyncio.Semaphore, delay_sec: int = POSTGAME_SETTLE_DELAY_SEC
     ) -> None:
+        """Spawn and track the background asyncio task for the post-game bulletin."""
         if "BULLETIN_PUBLISHED" in self.completed_milestones or self._bulletin_scheduled:
             return
         self._bulletin_scheduled = True
@@ -367,7 +414,14 @@ class GameAgent:
         self.pending_bulletin_tasks.add(task)
         task.add_done_callback(self.pending_bulletin_tasks.discard)
 
+    # -------------------------------------------------------------------------
+    # Per-Game 30-Second Snapshot Coordinator
+    # Orchestrates Redis Halftime snooze checks, milestone detection (Path B ->
+    # QuarterSummaryAgent + 30s post-Final SportscasterAgent), and pre-filtered
+    # live play evaluation (Path A -> Haiku 4.5) concurrently for one matchup.
+    # -------------------------------------------------------------------------
     async def process_snapshot(self, snapshot: dict, semaphore: asyncio.Semaphore) -> None:
+        """Evaluate a new 30s scoreboard snapshot for milestones, snoozes, and play alerts."""
         await self.hydrate_from_redis()
 
         # ADR-013: Native 10-minute Redis Halftime snooze lock (with early Q3 kickoff wake-up)
@@ -459,7 +513,13 @@ class GameAgent:
         self.prev_snapshot = snapshot
         await self.state_store.set_prev_snapshot(self.game_id, snapshot)
 
+    # -------------------------------------------------------------------------
+    # Two-Turn Live Play Evaluation Loop (`claude-haiku-4-5`, ADR-006 & ADR-008)
+    # Forces `classify_game_event` on Turn 1 and immediately short-circuits if
+    # urgency != HIGH (saving ~50% of tokens on medium/routine borderline plays).
+    # -------------------------------------------------------------------------
     async def _evaluate_update(self, game_snapshot: dict, previous_snapshot: dict | None) -> None:
+        """Classify a material game change with Haiku 4.5 and dispatch HIGH-urgency alerts."""
         messages = [
             {
                 "role": "user",
@@ -524,8 +584,14 @@ class GameAgent:
                 break
 
 
-# 5. Single Coordinating Orchestrator Backed by Vault, Redis & 3-Node Kafka (ADR-004..017)
+# -----------------------------------------------------------------------------
+# Primary Multi-Game Coordinator Loop (`run_monitor`)
+# Loads secrets from Vault, connects Redis and 3-node Kafka, fans out concurrent
+# per-game coroutines every 30s via `asyncio.gather`, sleeps globally if all
+# active games are in Halftime snooze, and awaits pending post-game bulletins.
+# -----------------------------------------------------------------------------
 async def run_monitor(poll_interval_sec: int = 30, max_concurrency: int = 8) -> None:
+    """Entry-point async coordinator managing the full Sunday NFL slate and newsroom."""
     print(
         f"Starting NFL Telemetry & Newsroom Coordinator "
         f"(v4.1 | alerts/quarters={LIVE_ALERT_MODEL_ID}, bulletins={SPORTSCASTER_MODEL_ID}, "

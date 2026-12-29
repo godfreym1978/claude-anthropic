@@ -40,6 +40,11 @@ Evolve the `v3.0` live NFL monitor into a **single-command, crash-proof, event-b
   * After 30s, `SportscasterAgent` (`claude-sonnet-4-6`, real-time `messages.create` per `ADR-016`) fetches that `game_id`'s ordered Kafka events (`fetch_game_timeline`, strictly skipping if 0 Kafka events exist) + calls `get_game_boxscore(game_id)` -> writes **3 narrative prose paragraphs** and deterministically appends a **Tabular Box-Score & Quarter-Progression Footnote** (`Scoring by Quarter`, `Official Team Leaders`, and `Quarter-by-Quarter Summary Log` from Kafka `QUARTER_SUMMARY` events at `0` extra LLM output tokens) to `NFL/bulletins/*.md`, marking `BULLETIN_PUBLISHED` in Redis.
   * When the final live game of the slate ends, `run_monitor()` awaits any in-flight 30s `pending_bulletin_tasks` before exiting.
 
+### 2.4 Code Readability & Self-Documentation Contract (`ADR-018`)
+To ensure every module is immediately understandable to non-Python readers, Solution Architects browsing GitHub, and coding agents / IDE tooling (analogous to how tool `description` fields orient Claude):
+1. **Top-of-File Flower-Box Header:** Every Python module must open with a standardized banner listing `Module`, `Role`, `Spec / ADRs`, `Model(s)`, `Integrations`, `Description`, and CLI `Usage`.
+2. **Method-Level Plain-English Headers & Docstrings:** Every public/core function and class method must carry a short plain-English header banner (`# --- ... ---`) explaining **what it accomplishes architecturally and why** (avoiding low-level Python syntax narration), paired with a concise 1-line Python docstring for IDE/agent introspection.
+
 ---
 
 ## 3. `v4.1` Coordinator & Sub-Agent Flow Diagram
@@ -78,6 +83,7 @@ flowchart TD
 - [x] **AC-16 (3-Node Kafka 24h Storyline Stream):** Live `PLAY_HIGHLIGHT` and `QUARTER_MILESTONE` events stream to `nfl.game.events` (`3` partitions, `3x` replication, `24h` retention, keyed by `game_id`).
 - [x] **AC-17 (30s Post-Final `SportscasterAgent` Sub-Agent):** Controlled by the single `nfl_sunday_agent.py` coordinator — waits 30 seconds non-blockingly after `FINAL`, consumes the game's Kafka timeline + settled ESPN boxscore on real-time `claude-sonnet-4-6`, writes a 3-paragraph Markdown report to `NFL/bulletins/`, and exits at `0` tokens if a game has no Kafka stream events.
 - [x] **AC-18 (Tabular `QuarterSummaryAgent` & Bulletin Footnote Tables):** `QuarterSummaryAgent` renders aligned ASCII tables (`Quarter Linescore` + `Team Leaders`) and publishes `QUARTER_SUMMARY` records to Kafka; `SportscasterAgent` keeps its 3 paragraphs pure narrative prose and deterministically appends Markdown `Scoring by Quarter`, `Official Team Leaders`, and `Quarter-by-Quarter Summary Log` footnote tables (`0` extra output tokens).
+- [x] **AC-19 (Two-Level Self-Documenting Code Standard):** All 6 Python modules include both a standardized top-of-file flower-box header and plain-English method-level header blocks + 1-line docstrings summarizing architectural intent.
 
 ---
 
@@ -93,3 +99,4 @@ flowchart TD
 | **ADR-015** | `v4.0` | Implemented | Schedule `SportscasterAgent` (`claude-sonnet-4-6`) as a non-blocking sub-agent task **30 seconds after `FINAL`** inside `nfl_sunday_agent.py` | Eliminates running a second terminal process while giving ESPN's `/summary` endpoint 30s to settle final-play box-score totals before generating the 3-paragraph bulletin. |
 | **ADR-016** | `v4.1` | Implemented | Use real-time `messages.create` (rather than the `50%`-off Message Batches API) for `FINAL + 30s` per-game bulletins; reserve Message Batches for multi-game weekly roundups | Message Batches executes 1 turn per batch (incompatible with multi-turn tool calls without pre-fetching) and carries an up-to-24h SLA that complicates process exit and road-fan UX, whereas Kafka + box-score trimming already reduce real-time Sonnet 4.6 cost to ~1.3¢/game (~0.65¢ delta). |
 | **ADR-017** | `v4.1` | Implemented | Format `QuarterSummaryAgent` output as aligned ASCII tables, persist `QUARTER_SUMMARY` cards in Kafka, and deterministically append Markdown Linescore, Team Leaders, and Quarter-Recap Footnote Tables to `SportscasterAgent` prose bulletins | Numbers scan best in tables while articles read best in prose; rendering the Markdown footnote tables deterministically in Python guarantees exact stat formatting at `0` extra Sonnet output tokens. |
+| **ADR-018** | `v4.1` | Implemented | Enforce a two-level self-documentation standard across all modules: top-of-file flower-box headers + plain-English method-level header banners and 1-line docstrings | Just as tool descriptions guide Claude at runtime, plain-English method headers let non-Python readers and coding agents grasp each function's architectural role without reading implementation syntax line-by-line. |

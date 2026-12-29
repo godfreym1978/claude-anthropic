@@ -1,6 +1,6 @@
 # NFL Event-Driven Newsroom & Telemetry Agent (`v4.1`)
 
-A spec-driven, single-command multi-agent sports newsroom built for **Claude Certified Architect – Foundations (CCA-F)** mastery. See [SPEC.md](./SPEC.md) for full contracts, acceptance criteria (`AC-1`..`AC-18`), and the Architecture Decision Log (`ADR-001`..`ADR-017`).
+A spec-driven, single-command multi-agent sports newsroom built for **Claude Certified Architect – Foundations (CCA-F)** mastery. See [SPEC.md](./SPEC.md) for full contracts, acceptance criteria (`AC-1`..`AC-19`), and the Architecture Decision Log (`ADR-001`..`ADR-018`).
 
 ## Modular Architecture (`NFL/`)
 

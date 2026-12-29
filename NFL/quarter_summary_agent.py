@@ -2,7 +2,7 @@
 ================================================================================
 Module:       quarter_summary_agent.py
 Role:         Isolated Milestone Tabular Box-Score Sub-Agent (QuarterSummaryAgent)
-Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-010, ADR-011, ADR-017)
+Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-010, ADR-011, ADR-017, ADR-018)
 Model:        claude-haiku-4-5 (via AsyncAnthropic, quarantined messages[] loop)
 Integrations: ESPN Game Summary REST API (/summary?event=<game_id>),
               invoked by nfl_sunday_agent.py (publishes QUARTER_SUMMARY to Kafka)
@@ -107,6 +107,11 @@ class BoxscoreFetchError(RuntimeError):
     """Raised when ESPN's per-game summary endpoint fails or lacks box-score stats."""
 
 
+# -----------------------------------------------------------------------------
+# Once-Per-Game Period Milestone Detector
+# Inspects scoreboard transitions to trigger END_Q1, HALFTIME, END_Q3, or FINAL
+# at most once per game (even if ESPN skips "End of Period" between 30s polls).
+# -----------------------------------------------------------------------------
 def detect_new_milestone(
     prev: dict | None, curr: dict, completed_milestones: set[str]
 ) -> str | None:
@@ -145,7 +150,13 @@ def detect_new_milestone(
     return None
 
 
+# -----------------------------------------------------------------------------
+# Numeric Stat Parser & Top-Player Stat Line Extractor
+# Sorts ESPN player stat tables by yardage (YDS) and formats only the top QB,
+# rusher, and receiver stat lines needed for the summary card.
+# -----------------------------------------------------------------------------
 def _parse_int_stat(raw_val: str) -> int:
+    """Safely convert an ESPN stat string into an integer for sorting."""
     try:
         return int(float(raw_val))
     except (ValueError, TypeError):
@@ -155,6 +166,7 @@ def _parse_int_stat(raw_val: str) -> int:
 def _extract_category_leaders(
     stat_cat: dict, keep_labels: list[str], sort_label: str = "YDS", top_n: int = 1
 ) -> list[str]:
+    """Rank athletes in an ESPN stat category and return concise leader strings."""
     labels: list[str] = stat_cat.get("labels", [])
     athletes: list[dict] = stat_cat.get("athletes", [])
     if not athletes:
@@ -181,8 +193,13 @@ def _extract_category_leaders(
     return lines
 
 
+# -----------------------------------------------------------------------------
+# 99.9% Payload-Trimming ESPN Box-Score Retriever (ADR-011)
+# Downloads ESPN's ~650 KB game summary JSON and strips play-by-play bloat in
+# Python, returning ~500 bytes of quarter linescores + QB/rush/receiving leaders.
+# -----------------------------------------------------------------------------
 def fetch_trimmed_boxscore(game_id: str) -> dict:
-    """Fetch ESPN /summary?event=<game_id> and trim ~200 KB JSON down to ~300 tokens."""
+    """Fetch ESPN /summary?event=<game_id> and trim ~650 KB JSON down to ~500 bytes."""
     url = ESPN_SUMMARY_URL.format(game_id=game_id)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
 
@@ -248,6 +265,11 @@ def fetch_trimmed_boxscore(game_id: str) -> dict:
     return result
 
 
+# -----------------------------------------------------------------------------
+# Terminal ASCII Grid Table Renderer (ADR-017)
+# Computes column widths dynamically and draws aligned ASCII tables for console
+# quarter-break cards and post-game box-score footnotes.
+# -----------------------------------------------------------------------------
 def format_ascii_table(
     headers: list[str],
     rows: list[list[str]],
@@ -279,6 +301,11 @@ def format_ascii_table(
     return "\n".join(lines)
 
 
+# -----------------------------------------------------------------------------
+# Quarter-by-Quarter Linescore Table Builder
+# Aligns Q1–Q4 (plus OT periods when applicable) and current/final totals for
+# both teams, gracefully filling unplayed quarters with "-".
+# -----------------------------------------------------------------------------
 def build_linescore_table_data(
     snapshot: dict, boxscore: dict | None
 ) -> tuple[list[str], list[list[str]]]:
@@ -329,6 +356,11 @@ class QuarterSummaryAgent:
         self.client = client
         self.simulate_boxscore_error = simulate_boxscore_error
 
+    # -------------------------------------------------------------------------
+    # Sub-Agent Tool Executor & Tabular Console Card Dispatcher
+    # Handles `get_game_boxscore` (returning `is_error=True` on API failure so
+    # Claude never hallucinates stats) and prints the ASCII tables on Turn 2.
+    # -------------------------------------------------------------------------
     async def _execute_tool(
         self, name: str, tool_input: dict, snapshot: dict, turn_context: dict
     ) -> tuple[str, bool]:
@@ -404,7 +436,13 @@ class QuarterSummaryAgent:
 
         return f"Unknown tool: {name}", True
 
+    # -------------------------------------------------------------------------
+    # Quarantined 2-Turn Milestone Summary Loop (`claude-haiku-4-5`)
+    # Runs in an isolated `messages[]` context so box-score payloads never bloat
+    # the live play-by-play agent, returning the structured card for Kafka.
+    # -------------------------------------------------------------------------
     async def generate_summary(self, snapshot: dict, milestone: str) -> dict | None:
+        """Run the isolated 2-turn Haiku 4.5 loop and return the summary card dict."""
         print(
             f"  [SUB-AGENT] Spawning QuarterSummaryAgent ({SUMMARY_MODEL_ID}) "
             f"for {snapshot['matchup']} -> {milestone}"
@@ -477,6 +515,10 @@ class QuarterSummaryAgent:
         return turn_context.get("summary_card")
 
 
+# -----------------------------------------------------------------------------
+# Standalone CLI Test & Scoreboard Inspection Helpers (--list-games / --test-*)
+# Allows testing QuarterSummaryAgent and `is_error=True` recovery independently.
+# -----------------------------------------------------------------------------
 def _fetch_sample_scoreboard_game(game_id: str | None = None) -> tuple[dict, str]:
     """Fetch a real active or completed game from ESPN's scoreboard for standalone CLI testing."""
     req = urllib.request.Request(ESPN_SCOREBOARD_URL, headers={"User-Agent": "Mozilla/5.0"})
@@ -515,6 +557,7 @@ def _fetch_sample_scoreboard_game(game_id: str | None = None) -> tuple[dict, str
 
 
 def _list_scoreboard_games() -> None:
+    """Print all current-week NFL game IDs, scores, and statuses from ESPN."""
     req = urllib.request.Request(ESPN_SCOREBOARD_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -532,6 +575,7 @@ def _list_scoreboard_games() -> None:
 
 
 async def _run_cli_test(game_id: str | None, simulate_error: bool) -> None:
+    """Load API key from Vault and run a standalone QuarterSummaryAgent test."""
     from vault_config import fetch_anthropic_api_key
 
     api_key = await asyncio.to_thread(fetch_anthropic_api_key)

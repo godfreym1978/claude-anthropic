@@ -2,7 +2,7 @@
 ================================================================================
 Module:       sportscaster_agent.py
 Role:         End-of-Game 3-Paragraph News Bulletin Sub-Agent (SportscasterAgent)
-Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-014..ADR-017)
+Spec / ADRs:  NFL/SPEC.md (v4.1 | ADR-014..ADR-018)
 Model:        claude-sonnet-4-6 (Real-Time Tiered Escalation per ADR-016)
 Integrations: kafka_events.py (24h per-game highlight + QUARTER_SUMMARY timeline),
               quarter_summary_agent.py (trimmed ESPN boxscore + tabular helpers),
@@ -133,8 +133,14 @@ class SportscasterAgent:
         self.client = client
         self.event_bus = event_bus
 
+    # -------------------------------------------------------------------------
+    # GitHub-Flavored Markdown Table Formatter
+    # Escapes pipe/newline characters and formats aligned Markdown tables so
+    # post-game numeric footnotes render cleanly with zero LLM output tokens.
+    # -------------------------------------------------------------------------
     @staticmethod
     def _md_cell(value: object) -> str:
+        """Escape pipe characters and collapse newlines inside a Markdown cell."""
         return str(value).replace("|", "\\|").replace("\n", " ").strip()
 
     @classmethod
@@ -144,6 +150,7 @@ class SportscasterAgent:
         rows: list[list[str]],
         right_align_cols: set[int] | None = None,
     ) -> str:
+        """Render headers and rows as a GitHub-Flavored Markdown table."""
         right_cols = right_align_cols or set()
         header_line = "| " + " | ".join(cls._md_cell(h) for h in headers) + " |"
         sep_cells = [
@@ -156,6 +163,11 @@ class SportscasterAgent:
         ]
         return "\n".join([header_line, sep_line, *body_lines])
 
+    # -------------------------------------------------------------------------
+    # Kafka Quarter-Summary Extractor
+    # Collects END_Q1, HALFTIME, END_Q3, and FINAL summary cards recorded in
+    # Kafka during the broadcast so they appear as a chronological log footnote.
+    # -------------------------------------------------------------------------
     @staticmethod
     def _extract_quarter_summaries(timeline: list[dict]) -> list[dict]:
         """Extract deduplicated QUARTER_SUMMARY records captured in Kafka across Q1..FINAL."""
@@ -176,10 +188,16 @@ class SportscasterAgent:
                 ordered.append(val)
         return ordered
 
+    # -------------------------------------------------------------------------
+    # Team Statistical Leaders Row Builder (With Graceful Fallback)
+    # Builds Away/Home QB, Rusher, and Receiver rows from the settled official
+    # boxscore, falling back to Kafka quarter cards if ESPN's endpoint errors.
+    # -------------------------------------------------------------------------
     @staticmethod
     def _extract_leader_rows(
         snapshot: dict, boxscore: dict | None, quarter_summaries: list[dict]
     ) -> list[list[str]]:
+        """Return [Team, QB Passing, Lead Rusher, Lead Receiver] rows for both teams."""
         away_abbr, _, home_abbr = snapshot.get("matchup", "AWAY @ HOME").partition(" @ ")
         away_label = away_abbr or "AWAY"
         home_label = home_abbr or "HOME"
@@ -221,6 +239,11 @@ class SportscasterAgent:
             [home_label, unavailable, unavailable, unavailable],
         ]
 
+    # -------------------------------------------------------------------------
+    # Zero-Token Tabular Footnote Generator (ADR-017)
+    # Deterministically assembles the Scoring by Quarter, Official Team Leaders,
+    # and Quarter-by-Quarter Summary Log tables in both Markdown and ASCII.
+    # -------------------------------------------------------------------------
     def _build_tabular_footnotes(
         self, snapshot: dict, boxscore: dict | None, timeline: list[dict]
     ) -> tuple[str, str]:
@@ -268,6 +291,11 @@ class SportscasterAgent:
 
         return "\n\n".join(md_sections) + "\n", "\n".join(ascii_sections)
 
+    # -------------------------------------------------------------------------
+    # Markdown Bulletin File Writer
+    # Combines Sonnet's 3 narrative prose paragraphs with the deterministic
+    # tabular box-score footnote and writes `NFL/bulletins/YYYY-MM-DD_*.md`.
+    # -------------------------------------------------------------------------
     def _save_markdown_bulletin(
         self,
         snapshot: dict,
@@ -275,6 +303,7 @@ class SportscasterAgent:
         timeline: list[dict],
         boxscore: dict | None,
     ) -> tuple[Path, str]:
+        """Save the complete Markdown article + tabular footnote to `NFL/bulletins/`."""
         BULLETINS_DIR.mkdir(parents=True, exist_ok=True)
         date_str = datetime.date.today().isoformat()
         safe_matchup = snapshot["matchup"].replace(" @ ", "_at_").replace(" ", "_")
@@ -297,6 +326,11 @@ class SportscasterAgent:
         out_path.write_text(md_content, encoding="utf-8")
         return out_path, ascii_footnote
 
+    # -------------------------------------------------------------------------
+    # Sub-Agent Tool Executor (`get_game_boxscore` & `publish_game_bulletin`)
+    # Fetches the settled ESPN boxscore on Turn 1 and writes/prints the final
+    # prose report + tabular footnote when Sonnet calls `publish_game_bulletin`.
+    # -------------------------------------------------------------------------
     async def _execute_tool(
         self,
         name: str,
@@ -305,6 +339,7 @@ class SportscasterAgent:
         timeline: list[dict],
         turn_context: dict,
     ) -> tuple[str, bool]:
+        """Execute SportscasterAgent tool call and return (json_result, is_error)."""
         if name == "get_game_boxscore":
             gid = tool_input["game_id"]
             try:
@@ -337,9 +372,15 @@ class SportscasterAgent:
 
         return f"Unknown tool: {name}", True
 
+    # -------------------------------------------------------------------------
+    # Post-Game Bulletin Synthesis Loop (`claude-sonnet-4-6`, ADR-015 & ADR-016)
+    # Reads the game's 24h Kafka timeline (exiting at 0 tokens if empty), forces
+    # `get_game_boxscore` on Turn 1, and forces `publish_game_bulletin` on Turn 2.
+    # -------------------------------------------------------------------------
     async def generate_bulletin(
         self, snapshot: dict, timeline_override: list[dict] | None = None
     ) -> Path | None:
+        """Synthesize and save the 3-paragraph post-game bulletin from Kafka + ESPN."""
         gid = snapshot["game_id"]
         if timeline_override is not None:
             timeline = timeline_override
@@ -434,7 +475,13 @@ class SportscasterAgent:
         return saved_file
 
 
+# -----------------------------------------------------------------------------
+# Standalone CLI Runners (Kafka-Gated Stream Mode & Opt-In `--from-espn` Mode)
+# Supports generating bulletins strictly from tracked Kafka games or running an
+# ad-hoc preview on completed ESPN games without polluting the live Kafka topic.
+# -----------------------------------------------------------------------------
 async def _run_cli_from_kafka(game_id: str | None, all_stream: bool = False) -> None:
+    """Run SportscasterAgent strictly against games present in the 24h Kafka stream."""
     from vault_config import fetch_anthropic_api_key
 
     bus = KafkaEventBus.from_env()
